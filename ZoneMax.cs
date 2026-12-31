@@ -533,52 +533,78 @@ namespace ZoneMax
         // A monitor waking from sleep comes back in steps: Windows can drop to a 1024x768 fallback for a
         // couple of seconds before the real mode returns, re-maximizing every window on the way. Nothing
         // measured in between is worth acting on or remembering, so from the first WM_DISPLAYCHANGE
-        // until the display has been quiet for DISPLAY_SETTLE_MS there are no placements, no arming and
-        // no home rewrites. Then the work areas are captured once and the windows go back to their zones.
-        const int DISPLAY_SETTLE_MS = 2000;
+        // until the display settles there are no placements, no arming and no home rewrites. Then the
+        // work areas are captured once and the windows go back to their zones.
+        //
+        // "Settled" is immediate when the screen is back exactly as the user had it -- taskbar and work
+        // area included, because Explorer moves those a moment after the mode changes. Any other layout
+        // may be a step on the way, so it has to stay unchanged for DISPLAY_SETTLE_MS first.
+        const int DISPLAY_SETTLE_MS = 3000;
         public static volatile bool DisplaySettling = false;
-        static int displayQuietAt;            // CacheGate
+        static int displayChangedAt;          // CacheGate
         static bool recapturePending;         // CacheGate
+        static string capturedLayout;         // CacheGate: as of the last capture
+        static int capturedAt;                // CacheGate
+        static string usedLayout;             // CacheGate: the last one somebody clicked in, so never the fallback
 
         public static void DisplayChanging()
         {
             lock (CacheGate)
             {
-                displayQuietAt = Environment.TickCount + DISPLAY_SETTLE_MS;
+                if (!DisplaySettling && (usedLayout == null || (LastClickTick - capturedAt) > 0))
+                    usedLayout = capturedLayout;
+                displayChangedAt = Environment.TickCount;
                 DisplaySettling = true;
             }
+        }
+
+        // Everything a capture depends on, read fresh: the cached monitor list is stale by definition here.
+        static string LayoutNow()
+        {
+            StringBuilder sb = new StringBuilder();
+            N.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr h, IntPtr hdc, ref N.RECT r, IntPtr d)
+            {
+                N.MONITORINFO mi = Info(h);
+                sb.Append(mi.rcMonitor).Append(mi.rcWork).Append(ComputeTrueWork(mi.rcMonitor)).Append(';');
+                return true;
+            }, IntPtr.Zero);
+            return sb.ToString();
         }
 
         // Called from the watchdog. onSettled runs on the engine worker, after the recapture.
         public static void RecaptureIfSettled(Action onSettled)
         {
+            if (!DisplaySettling) return;
+            string layout = LayoutNow();
             lock (CacheGate)
             {
                 if (!DisplaySettling || recapturePending) return;
-                if ((displayQuietAt - Environment.TickCount) > 0) return;
+                if (layout != usedLayout && (Environment.TickCount - displayChangedAt) < DISPLAY_SETTLE_MS) return;
                 recapturePending = true;
             }
             Post(delegate
             {
                 int seen;
-                lock (CacheGate) seen = displayQuietAt;
+                lock (CacheGate) seen = displayChangedAt;
                 try { CaptureTrueWorkAreas(); }
                 finally
                 {
                     lock (CacheGate)
                     {
                         recapturePending = false;
-                        if (seen == displayQuietAt) DisplaySettling = false;   // else it changed again: go round once more
+                        if (seen == displayChangedAt) DisplaySettling = false;   // else it changed again: go round once more
                     }
                 }
                 if (!DisplaySettling) onSettled();
             });
         }
 
+        // Puts every misplaced window back in its home zone and returns how many there were.
         // UI thread only: MaybeHealStrayRestore's history is not locked.
-        public static void RefitWindows()
+        public static int RefitWindows()
         {
-            if (!Cfg.AutoFix) return;
+            if (!Cfg.AutoFix || DisplaySettling || Dragging) return 0;
+            int misplaced = 0;
             List<IntPtr> windows = new List<IntPtr>();
             N.EnumWindows(delegate(IntPtr h, IntPtr l) { windows.Add(h); return true; }, IntPtr.Zero);
             windows.Reverse();      // bottom first: every placement activates its window, so the top one must come last
@@ -596,7 +622,9 @@ namespace ZoneMax
                 N.RECT r = home.Rect;
                 string why = "DISPLAY -> [" + home.Name + "]";
                 Post(delegate { MaximizeIntoRect(h, r, why); });
+                misplaced++;
             }
+            return misplaced;
         }
 
         public static Config Cfg = new Config();
@@ -743,6 +771,8 @@ namespace ZoneMax
                         App.Log("!! SPI_SETWORKAREA failed for " + w + " err=" + Marshal.GetLastWin32Error());
                 }
             }
+            string layout = LayoutNow();
+            lock (CacheGate) { capturedLayout = layout; capturedAt = Environment.TickCount; }
             Thread.Sleep(120);
         }
 
@@ -1719,7 +1749,7 @@ namespace ZoneMax
                     Engine.DisarmIfDue();
                     Engine.RecaptureIfSettled(delegate
                     {
-                        try { BeginInvoke(new Action(delegate { Engine.RefitWindows(); RefreshTray(); })); } catch { }
+                        try { BeginInvoke(new Action(delegate { RefitUntilStable(3); RefreshTray(); })); } catch { }
                     });
                     if (++tick % 150 == 0) Engine.PruneDeadWindows();   // every ~30s
 
@@ -1752,6 +1782,28 @@ namespace ZoneMax
                 Engine.DisplayChanging();
             };
             Application.ApplicationExit += delegate { Cleanup(); };
+        }
+
+        // Apps are still reacting to the new screen while we place them, and one that re-maximizes while
+        // another window's zone is armed lands in that zone -- inside its own placement hold, so autofix
+        // never sees it. Look again once the queue has drained and the holds (900ms) have expired.
+        void RefitUntilStable(int passes)
+        {
+            if (Engine.RefitWindows() == 0 || passes <= 1) return;
+            Engine.Post(delegate
+            {
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        System.Windows.Forms.Timer again = new System.Windows.Forms.Timer();
+                        again.Interval = 1000;
+                        again.Tick += delegate { again.Stop(); again.Dispose(); RefitUntilStable(passes - 1); };
+                        again.Start();
+                    }));
+                }
+                catch { }
+            });
         }
 
         protected override void SetVisibleCore(bool value) { base.SetVisibleCore(false); }
