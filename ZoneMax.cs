@@ -529,6 +529,76 @@ namespace ZoneMax
         // While it is true we keep our hands off the window completely -- no arming, no autofix.
         public static volatile bool Dragging = false;
 
+        // ---- display changes -------------------------------------------------------
+        // A monitor waking from sleep comes back in steps: Windows can drop to a 1024x768 fallback for a
+        // couple of seconds before the real mode returns, re-maximizing every window on the way. Nothing
+        // measured in between is worth acting on or remembering, so from the first WM_DISPLAYCHANGE
+        // until the display has been quiet for DISPLAY_SETTLE_MS there are no placements, no arming and
+        // no home rewrites. Then the work areas are captured once and the windows go back to their zones.
+        const int DISPLAY_SETTLE_MS = 2000;
+        public static volatile bool DisplaySettling = false;
+        static int displayQuietAt;            // CacheGate
+        static bool recapturePending;         // CacheGate
+
+        public static void DisplayChanging()
+        {
+            lock (CacheGate)
+            {
+                displayQuietAt = Environment.TickCount + DISPLAY_SETTLE_MS;
+                DisplaySettling = true;
+            }
+        }
+
+        // Called from the watchdog. onSettled runs on the engine worker, after the recapture.
+        public static void RecaptureIfSettled(Action onSettled)
+        {
+            lock (CacheGate)
+            {
+                if (!DisplaySettling || recapturePending) return;
+                if ((displayQuietAt - Environment.TickCount) > 0) return;
+                recapturePending = true;
+            }
+            Post(delegate
+            {
+                int seen;
+                lock (CacheGate) seen = displayQuietAt;
+                try { CaptureTrueWorkAreas(); }
+                finally
+                {
+                    lock (CacheGate)
+                    {
+                        recapturePending = false;
+                        if (seen == displayQuietAt) DisplaySettling = false;   // else it changed again: go round once more
+                    }
+                }
+                if (!DisplaySettling) onSettled();
+            });
+        }
+
+        // UI thread only: MaybeHealStrayRestore's history is not locked.
+        public static void RefitWindows()
+        {
+            if (!Cfg.AutoFix) return;
+            List<IntPtr> windows = new List<IntPtr>();
+            N.EnumWindows(delegate(IntPtr h, IntPtr l) { windows.Add(h); return true; }, IntPtr.Zero);
+            windows.Reverse();      // bottom first: every placement activates its window, so the top one must come last
+            foreach (IntPtr w in windows)
+            {
+                IntPtr h = w;
+                if (!Manageable(h) || N.IsIconic(h)) continue;
+                if (!N.IsZoomed(h)) { MaybeHealStrayRestore(h); continue; }
+                IntPtr hMon = N.MonitorFromWindow(h, N.MONITOR_DEFAULTTONEAREST);
+                Zone home = HomeOf(h, hMon, ZonesOf(hMon));
+                N.RECT cur;
+                if (home == null || !N.GetWindowRect(h, out cur)) continue;
+                if (cur.NearlyEquals(home.Rect.Inflate(N.Border()), 12)) continue;
+                Hold(h, 900);
+                N.RECT r = home.Rect;
+                string why = "DISPLAY -> [" + home.Name + "]";
+                Post(delegate { MaximizeIntoRect(h, r, why); });
+            }
+        }
+
         public static Config Cfg = new Config();
 
         // #1A2B3C after every title: two Chrome windows showing the same page are otherwise
@@ -646,8 +716,11 @@ namespace ZoneMax
                 // Respect OTHER appbars (docked launchers etc): a tighter TOP/BOTTOM in Windows'
                 // rcWork cannot be our leftover -- our zones always span the work area's full
                 // height -- so adopt it. A narrower WIDTH is our signature; that heals to derived.
-                if (mi.rcWork.Top > truth.Top && mi.rcWork.Top < mi.rcMonitor.Bottom) truth.Top = mi.rcWork.Top;
-                if (mi.rcWork.Bottom < truth.Bottom && mi.rcWork.Bottom > mi.rcMonitor.Top) truth.Bottom = mi.rcWork.Bottom;
+                // It also discredits the height: a rect left over from another resolution (1024x720 on
+                // a 5120x1440 screen) is short because that screen was, not because of an appbar.
+                bool fullWidth = mi.rcWork.Left <= truth.Left + 2 && mi.rcWork.Right >= truth.Right - 2;
+                if (fullWidth && mi.rcWork.Top > truth.Top && mi.rcWork.Top < mi.rcMonitor.Bottom) truth.Top = mi.rcWork.Top;
+                if (fullWidth && mi.rcWork.Bottom < truth.Bottom && mi.rcWork.Bottom > mi.rcMonitor.Top) truth.Bottom = mi.rcWork.Bottom;
 
                 found.Add(new KeyValuePair<long, N.RECT>(hMon.ToInt64(), truth));
                 App.Log("monitor " + mi.rcMonitor + (IsPrimary(hMon) ? " [primary]" : "")
@@ -807,6 +880,7 @@ namespace ZoneMax
         // window could inherit a dead window's home and get yanked into a zone it never chose.
         public static void RememberHome(IntPtr h, Zone z)
         {
+            if (DisplaySettling) return;
             string val = null;
             if (z != null)
             {
@@ -979,6 +1053,7 @@ namespace ZoneMax
         public static void MaximizeIntoRect(IntPtr hwnd, N.RECT target, string why)
         {
             if (target.Area <= 0) { App.Log("!! refusing to maximize into empty rect " + target); return; }
+            if (DisplaySettling) return;     // the target was measured on a screen that is changing
             IntPtr hMon = N.MonitorFromRect(ref target, N.MONITOR_DEFAULTTONEAREST);
 
             for (int attempt = 1; ; attempt++)
@@ -1070,7 +1145,7 @@ namespace ZoneMax
 
         public static void ArmFor(IntPtr hwnd, Zone z, int ttlMs, bool ignoreShift)
         {
-            if (!Cfg.Seamless || Dragging || z == null) return;
+            if (!Cfg.Seamless || Dragging || DisplaySettling || z == null) return;
             // SHIFT = give me the whole monitor -- except when Shift is part of the combo that got
             // us here (Win+Shift+S), where it means nothing of the sort.
             if (!ignoreShift && (N.GetAsyncKeyState(N.VK_SHIFT) & 0x8000) != 0) return;
@@ -1116,7 +1191,7 @@ namespace ZoneMax
         {
             lock (Gate)
             {
-                if (armedMonitor == IntPtr.Zero) return;
+                if (armedMonitor == IntPtr.Zero || DisplaySettling) return;     // the recapture disarms
                 if ((armedUntil - Environment.TickCount) > 0) return;
                 DisarmLocked();
             }
@@ -1295,6 +1370,7 @@ namespace ZoneMax
         {
             if (!Cfg.AutoFix) return;
             if (Dragging) return;                          // hands off: the window is under the cursor right now
+            if (DisplaySettling) return;                   // RefitWindows() takes over once the display is quiet
             if (!N.IsZoomed(hwnd)) { MaybeHealStrayRestore(hwnd); return; }
 
             // Record BEFORE the Held bail: the only events an idle window ever fires happen while
@@ -1641,6 +1717,10 @@ namespace ZoneMax
                     if (!Engine.Dragging) Engine.RestoreSnap();
 
                     Engine.DisarmIfDue();
+                    Engine.RecaptureIfSettled(delegate
+                    {
+                        try { BeginInvoke(new Action(delegate { Engine.RefitWindows(); RefreshTray(); })); } catch { }
+                    });
                     if (++tick % 150 == 0) Engine.PruneDeadWindows();   // every ~30s
 
                     // Dead-hook detector: the system saw input in the last 2s, but no hook callback
@@ -1665,16 +1745,11 @@ namespace ZoneMax
 
             SystemEvents.DisplaySettingsChanged += delegate
             {
-                App.Log("display settings changed -- recapturing");
-                // On the worker: the recapture broadcasts WM_SETTINGCHANGE to every window and
-                // sleeps -- running that on the pump thread is a textbook way to get the LL hooks
-                // timed out, and display changes happen a lot on this machine.
-                Engine.Post(delegate
-                {
-                    Engine.Disarm();
-                    Engine.CaptureTrueWorkAreas();
-                    try { BeginInvoke(new Action(RefreshTray)); } catch { }
-                });
+                // The watchdog recaptures once the display is quiet, and does it on the worker: that
+                // broadcasts WM_SETTINGCHANGE to every window and sleeps, and running it on the pump
+                // thread is a textbook way to get the LL hooks timed out.
+                App.Log("display settings changed -- recapturing when it settles");
+                Engine.DisplayChanging();
             };
             Application.ApplicationExit += delegate { Cleanup(); };
         }
@@ -1697,6 +1772,7 @@ namespace ZoneMax
             else if (m.Msg == 0x007E)   // WM_DISPLAYCHANGE
             {
                 App.Log("BCAST WM_DISPLAYCHANGE");
+                Engine.DisplayChanging();
             }
             base.WndProc(ref m);
         }
