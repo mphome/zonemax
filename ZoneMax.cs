@@ -1579,6 +1579,12 @@ namespace ZoneMax
             Location = new Point(-4000, -4000);
             Size = new Size(1, 1);
 
+            // SetVisibleCore() keeps this form from ever being shown, and a form that is never shown
+            // gets no window handle on its own. Without one every BeginInvoke below throws, the hook's
+            // catch swallows it, and Classify() never runs: no drags, no edge drops. Reading Handle
+            // creates it.
+            if (Handle == IntPtr.Zero) App.Log("!! tray window has no handle -- drag zones will not work");
+
             BuildTray();
             LoadEverything();
             Engine.AdoptExistingWindows();
