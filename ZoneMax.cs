@@ -216,6 +216,9 @@ namespace ZoneMax
         [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
         [DllImport("user32.dll", SetLastError = true)] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
         [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr hIcon);
+        [DllImport("user32.dll")] public static extern bool GetClipCursor(out RECT r);
+        [DllImport("user32.dll")] public static extern bool ClipCursor(ref RECT r);
+        [DllImport("user32.dll", EntryPoint = "ClipCursor")] public static extern bool UnclipCursor(IntPtr none);
         [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
         [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
         [DllImport("advapi32.dll")] public static extern bool OpenProcessToken(IntPtr proc, uint access, out IntPtr token);
@@ -1142,7 +1145,6 @@ namespace ZoneMax
         // the drag; drop (or drag end seen by the watchdog) -> Snap back ON. Startup and the
         // watchdog both re-enable it, so a crash mid-drag cannot leave Snap off.
         static volatile bool snapSuppressed = false;
-        public static bool SnapSuppressed { get { return snapSuppressed; } }
 
         public static void SuppressSnapForDrag(IntPtr hwnd)
         {
@@ -1155,6 +1157,23 @@ namespace ZoneMax
             N.SpiPtr(N.SPI_SETWINARRANGING, 0, IntPtr.Zero, 0);
             snapSuppressed = true;
             if (Cfg.Verbose) App.Log("     SNAP off (mid-drag)");
+        }
+
+        // Windows confines the cursor to the work area for the length of a move, and it reads that
+        // area when the move begins -- while the click still has it armed to a single zone. The
+        // window would then hit an invisible wall at the zone border until the button is released.
+        // Top and bottom stay as they are: they keep a title bar from being dropped behind the taskbar.
+        public static void WidenDragClip()
+        {
+            if (!Dragging) return;
+            N.RECT clip;
+            if (!N.GetClipCursor(out clip)) return;
+            Rectangle desktop = SystemInformation.VirtualScreen;
+            if (clip.Left <= desktop.Left && clip.Right >= desktop.Right) return;
+            if (Monitors().Count > 1) { N.UnclipCursor(IntPtr.Zero); return; }
+            clip.Left = desktop.Left;
+            clip.Right = desktop.Right;
+            N.ClipCursor(ref clip);
         }
 
         public static void RestoreSnap()
@@ -1952,8 +1971,7 @@ namespace ZoneMax
                             BeginInvoke(new Action(delegate { Classify(ptCopy); }));
                         }
                     }
-                    else if (msg == N.WM_MOUSEMOVE && Engine.Dragging && !Engine.SnapSuppressed
-                             && pressed != IntPtr.Zero)
+                    else if (msg == N.WM_MOUSEMOVE && Engine.Dragging && pressed != IntPtr.Zero)
                     {
                         // The drag-start attempt may have run before Windows restored the window
                         // (Snap OFF while it's still zoomed would break the restore itself), so
@@ -1963,7 +1981,7 @@ namespace ZoneMax
                         {
                             lastSnapTry = t;
                             IntPtr dh2 = pressed;
-                            Engine.Post(delegate { Engine.SuppressSnapForDrag(dh2); });
+                            Engine.Post(delegate { Engine.WidenDragClip(); Engine.SuppressSnapForDrag(dh2); });
                         }
                     }
                     else if (msg == N.WM_MOUSEMOVE && pressed != IntPtr.Zero && !Engine.Dragging)
@@ -1987,6 +2005,7 @@ namespace ZoneMax
                             Engine.Post(delegate
                             {
                                 Engine.Disarm();
+                                Engine.WidenDragClip();
                                 Engine.SuppressSnapForDrag(dh);   // native edge-snap out of the way
                                 if (Engine.Cfg.Verbose) App.Log("DRAG start \"" + N.TitleOf(dh) + "\"");
                             });
