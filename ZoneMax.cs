@@ -236,6 +236,7 @@ namespace ZoneMax
         [DllImport("user32.dll", CharSet = CharSet.Auto)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string win);
         [DllImport("shell32.dll")] public static extern IntPtr SHAppBarMessage(uint msg, ref APPBARDATA d);
         [DllImport("kernel32.dll")] public static extern IntPtr GetModuleHandle(string name);
+        [DllImport("kernel32.dll")] public static extern int WTSGetActiveConsoleSessionId();
 
         public static int Border() { return GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER); }
 
@@ -529,6 +530,15 @@ namespace ZoneMax
         // While it is true we keep our hands off the window completely -- no arming, no autofix.
         public static volatile bool Dragging = false;
 
+        // ---- remote sessions -------------------------------------------------------
+        // Zones divide the physical screen. While this session is shown somewhere else (Remote Desktop) or
+        // nowhere (disconnected, another user at the console), its "monitor" is a stand-in of whatever size
+        // the client asked for: windows are left to plain Windows, and the homes are kept as they were, so
+        // everything goes back to its zone once the session returns to the console.
+        // Reads one shared-memory field, cheap enough for the hooks.
+        static readonly int OwnSession = Process.GetCurrentProcess().SessionId;
+        public static bool OffConsole { get { return N.WTSGetActiveConsoleSessionId() != OwnSession; } }
+
         // ---- display changes -------------------------------------------------------
         // A monitor waking from sleep comes back in steps: Windows can drop to a 1024x768 fallback for a
         // couple of seconds before the real mode returns, re-maximizing every window on the way. Nothing
@@ -603,7 +613,7 @@ namespace ZoneMax
         // UI thread only: MaybeHealStrayRestore's history is not locked.
         public static int RefitWindows()
         {
-            if (!Cfg.AutoFix || DisplaySettling || Dragging) return 0;
+            if (!Cfg.AutoFix || DisplaySettling || Dragging || OffConsole) return 0;
             int misplaced = 0;
             List<IntPtr> windows = new List<IntPtr>();
             N.EnumWindows(delegate(IntPtr h, IntPtr l) { windows.Add(h); return true; }, IntPtr.Zero);
@@ -771,8 +781,11 @@ namespace ZoneMax
                         App.Log("!! SPI_SETWORKAREA failed for " + w + " err=" + Marshal.GetLastWin32Error());
                 }
             }
-            string layout = LayoutNow();
-            lock (CacheGate) { capturedLayout = layout; capturedAt = Environment.TickCount; }
+            if (!OffConsole)        // a remote client's screen is never the layout to come back to
+            {
+                string layout = LayoutNow();
+                lock (CacheGate) { capturedLayout = layout; capturedAt = Environment.TickCount; }
+            }
             Thread.Sleep(120);
         }
 
@@ -910,7 +923,7 @@ namespace ZoneMax
         // window could inherit a dead window's home and get yanked into a zone it never chose.
         public static void RememberHome(IntPtr h, Zone z)
         {
-            if (DisplaySettling) return;
+            if (DisplaySettling || OffConsole) return;
             string val = null;
             if (z != null)
             {
@@ -1083,7 +1096,7 @@ namespace ZoneMax
         public static void MaximizeIntoRect(IntPtr hwnd, N.RECT target, string why)
         {
             if (target.Area <= 0) { App.Log("!! refusing to maximize into empty rect " + target); return; }
-            if (DisplaySettling) return;     // the target was measured on a screen that is changing
+            if (DisplaySettling || OffConsole) return;     // the target was measured on another screen
             IntPtr hMon = N.MonitorFromRect(ref target, N.MONITOR_DEFAULTTONEAREST);
 
             for (int attempt = 1; ; attempt++)
@@ -1175,7 +1188,7 @@ namespace ZoneMax
 
         public static void ArmFor(IntPtr hwnd, Zone z, int ttlMs, bool ignoreShift)
         {
-            if (!Cfg.Seamless || Dragging || DisplaySettling || z == null) return;
+            if (!Cfg.Seamless || Dragging || DisplaySettling || z == null || OffConsole) return;
             // SHIFT = give me the whole monitor -- except when Shift is part of the combo that got
             // us here (Win+Shift+S), where it means nothing of the sort.
             if (!ignoreShift && (N.GetAsyncKeyState(N.VK_SHIFT) & 0x8000) != 0) return;
@@ -1253,7 +1266,7 @@ namespace ZoneMax
 
         public static void SuppressSnapForDrag(IntPtr hwnd)
         {
-            if (snapSuppressed || !Dragging) return;
+            if (snapSuppressed || !Dragging || OffConsole) return;
             if (N.IsZoomed(hwnd)) return;    // restore hasn't happened yet -- Snap still has a job to do
             // fWinIni = 0, NOT SPIF_SENDCHANGE: the broadcast makes every zoned Chrome re-evaluate
             // its maximized bounds against the (full) work area -- i.e. every drag would visibly
@@ -1304,7 +1317,7 @@ namespace ZoneMax
 
         public static void HandleDrop(IntPtr hwnd, N.POINT cursor, N.RECT startRect)
         {
-            if (!Cfg.DragZones || !Manageable(hwnd)) return;
+            if (!Cfg.DragZones || OffConsole || !Manageable(hwnd)) return;
             if ((N.GetAsyncKeyState(N.VK_SHIFT) & 0x8000) != 0) return;    // SHIFT = leave it exactly where I dropped it
 
             // A drop only counts if the WINDOW moved. The cursor drifting 7px during an ordinary
@@ -1399,8 +1412,14 @@ namespace ZoneMax
         public static void CorrectIfNeeded(IntPtr hwnd)
         {
             if (!Cfg.AutoFix) return;
-            if (Dragging) return;                          // hands off: the window is under the cursor right now
             if (DisplaySettling) return;                   // RefitWindows() takes over once the display is quiet
+            if (OffConsole)
+            {
+                // A window the user un-maximizes remotely must not look like a stray restore back home.
+                if (WasZoomed.ContainsKey(hwnd)) WasZoomed[hwnd] = N.IsZoomed(hwnd);
+                return;
+            }
+            if (Dragging) return;                          // hands off: the window is under the cursor right now
             if (!N.IsZoomed(hwnd)) { MaybeHealStrayRestore(hwnd); return; }
 
             // Record BEFORE the Held bail: the only events an idle window ever fires happen while
@@ -1781,6 +1800,14 @@ namespace ZoneMax
                 App.Log("display settings changed -- recapturing when it settles");
                 Engine.DisplayChanging();
             };
+            // The remote screen can have the very size of the local one, and then no display change is reported.
+            SystemEvents.SessionSwitch += delegate(object s, SessionSwitchEventArgs e)
+            {
+                if (e.Reason != SessionSwitchReason.ConsoleConnect && e.Reason != SessionSwitchReason.ConsoleDisconnect
+                    && e.Reason != SessionSwitchReason.RemoteConnect && e.Reason != SessionSwitchReason.RemoteDisconnect) return;
+                App.Log("session " + e.Reason + " -- zones " + (Engine.OffConsole ? "paused" : "active"));
+                Engine.DisplayChanging();
+            };
             Application.ApplicationExit += delegate { Cleanup(); };
         }
 
@@ -1870,7 +1897,7 @@ namespace ZoneMax
                 N.RECT m = Engine.MonitorRect(hMon);
                 tip.Append("  |  " + m.Width + "px: " + (Engine.ModeOf(hMon) == Mode.Split ? "split" : "single"));
             }
-            string s = tip.ToString();
+            string s = Engine.OffConsole ? "ZoneMax  |  paused: remote session" : tip.ToString();
             tray.Text = s.Length > 62 ? s.Substring(0, 62) : s;
             RebuildSplitMenu();
         }
@@ -2257,7 +2284,7 @@ namespace ZoneMax
                                         + ") -- overlay storm expected; autofix sweeps it");
                         }
 
-                        if (Engine.Cfg.SnapKeys && !injected && isArrow && N.WinDown()
+                        if (Engine.Cfg.SnapKeys && !injected && isArrow && !Engine.OffConsole && N.WinDown()
                             && (N.GetAsyncKeyState(N.VK_CONTROL) & 0x8000) == 0
                             && (N.GetAsyncKeyState(N.VK_MENU) & 0x8000) == 0)
                         {
