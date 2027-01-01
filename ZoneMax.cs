@@ -1000,6 +1000,9 @@ namespace ZoneMax
         {
             IntPtr hMon = N.MonitorFromWindow(hwnd, N.MONITOR_DEFAULTTONEAREST);
             List<Zone> zs = ZonesOf(hMon);
+            // A minimized window is parked far off-screen, so its rect overlaps no zone at all. Its
+            // home is still the zone it was minimized from: that is where it has to come back to.
+            if (N.IsIconic(hwnd)) return HomeOf(hwnd, hMon, zs);
             N.RECT r;
             if (!N.GetWindowRect(hwnd, out r)) return null;
 
