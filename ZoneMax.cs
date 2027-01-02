@@ -65,6 +65,8 @@ namespace ZoneMax
         public const int SW_RESTORE = 9;
         public const int SW_MAXIMIZE = 3;
         public const int SW_MINIMIZE = 6;
+        public const int SW_SHOWMINNOACTIVE = 7;
+        public const int WPF_RESTORETOMAXIMIZED = 0x0002;
 
         public const int SPI_SETWORKAREA = 0x002F;
         public const int SPI_GETWINARRANGING = 0x0082;
@@ -173,6 +175,7 @@ namespace ZoneMax
         [StructLayout(LayoutKind.Sequential)] public struct KBDLLHOOKSTRUCT { public uint vkCode; public uint scanCode; public uint flags; public uint time; public IntPtr dwExtraInfo; }
         [StructLayout(LayoutKind.Sequential)] public struct APPBARDATA { public int cbSize; public IntPtr hWnd; public uint uCallbackMessage; public uint uEdge; public RECT rc; public IntPtr lParam; }
         [StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public int cbSize; public uint dwTime; }
+        [StructLayout(LayoutKind.Sequential)] public struct WINDOWPLACEMENT { public int length; public int flags; public int showCmd; public POINT ptMinPosition; public POINT ptMaxPosition; public RECT rcNormalPosition; }
 
         public delegate void WinEventProc(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time);
         public delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -186,6 +189,8 @@ namespace ZoneMax
         [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+        [DllImport("user32.dll")] public static extern bool GetWindowPlacement(IntPtr h, ref WINDOWPLACEMENT p);
+        [DllImport("user32.dll")] public static extern bool SetWindowPlacement(IntPtr h, ref WINDOWPLACEMENT p);
         [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
         [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
         [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
@@ -988,6 +993,11 @@ namespace ZoneMax
                 foreach (long k in Suppress.Keys)
                     if (!N.IsWindow((IntPtr)k)) { if (dead == null) dead = new List<long>(); dead.Add(k); }
                 if (dead != null) foreach (long k in dead) Suppress.Remove(k);
+
+                dead = null;
+                foreach (long k in Parked.Keys)
+                    if (!N.IsWindow((IntPtr)k)) { if (dead == null) dead = new List<long>(); dead.Add(k); }
+                if (dead != null) foreach (long k in dead) Parked.Remove(k);
             }
         }
 
@@ -1414,6 +1424,8 @@ namespace ZoneMax
 
         public static void CorrectIfNeeded(IntPtr hwnd)
         {
+            if (N.IsIconic(hwnd)) ParkInHome(hwnd);
+            else if (ReturnFromParking(hwnd)) return;
             if (!Cfg.AutoFix) return;
             if (DisplaySettling) return;                   // RefitWindows() takes over once the display is quiet
             if (OffConsole)
@@ -1482,6 +1494,83 @@ namespace ZoneMax
             N.RECT fixRect = home.Rect;
             string fixWhy = "AUTOFIX -> [" + home.Name + "]";
             Post(delegate { MaximizeIntoRect(hwnd, fixRect, fixWhy); });
+        }
+
+        // ---- minimized windows -----------------------------------------------------
+        // A window minimized while maximized comes back maximized against the work area of that instant:
+        // the whole monitor, or the other half if that one happens to be armed. Arming its own zone first
+        // is impossible, because nothing says which window the taskbar is about to restore. So the window
+        // is prepared while it is still minimized: it forgets that it has to come back maximized, and its
+        // normal rect becomes its home zone. It then opens right there, and is maximized in place.
+        static readonly Dictionary<long, bool> Parked = new Dictionary<long, bool>();   // CacheGate
+
+        static void ParkInHome(IntPtr hwnd)
+        {
+            if (!Cfg.AutoFix || DisplaySettling || OffConsole || !Manageable(hwnd)) return;
+            lock (CacheGate) { if (Parked.ContainsKey(hwnd.ToInt64())) return; }
+            Post(delegate
+            {
+                lock (Gate)
+                {
+                    N.WINDOWPLACEMENT wp = new N.WINDOWPLACEMENT();
+                    wp.length = Marshal.SizeOf(typeof(N.WINDOWPLACEMENT));
+                    if (!N.IsIconic(hwnd) || !N.GetWindowPlacement(hwnd, ref wp)) return;
+                    if ((wp.flags & N.WPF_RESTORETOMAXIMIZED) == 0) return;       // comes back as a normal window anyway
+                    IntPtr hMon = N.MonitorFromWindow(hwnd, N.MONITOR_DEFAULTTONEAREST);
+                    Zone home = HomeOf(hwnd, hMon, ZonesOf(hMon));
+                    if (home == null || home.Rect.NearlyEquals(TrueWorkOf(hMon), 2)) return;   // plain Windows gets it right
+                    // Placement coordinates count from the corner of the work area, which may be armed right now.
+                    N.MONITORINFO mi = Info(hMon);
+                    int dx = mi.rcWork.Left - mi.rcMonitor.Left, dy = mi.rcWork.Top - mi.rcMonitor.Top;
+                    wp.rcNormalPosition = N.RECT.FromXYWH(home.Rect.Left - dx, home.Rect.Top - dy, home.Rect.Width, home.Rect.Height);
+                    wp.flags &= ~N.WPF_RESTORETOMAXIMIZED;
+                    wp.showCmd = N.SW_SHOWMINNOACTIVE;
+                    lock (CacheGate) { Parked[hwnd.ToInt64()] = true; }
+                    if (N.SetWindowPlacement(hwnd, ref wp))
+                    {
+                        if (Cfg.Verbose) App.Log("PARK \"" + N.TitleOf(hwnd) + "\"" + Tag(hwnd) + " will open in [" + home.Name + "]");
+                    }
+                    else lock (CacheGate) { Parked.Remove(hwnd.ToInt64()); }
+                }
+            });
+        }
+
+        // True when the window has just come back from parking and is being maximized in its zone.
+        static bool ReturnFromParking(IntPtr hwnd)
+        {
+            lock (CacheGate) { if (Parked.Count == 0 || !Parked.Remove(hwnd.ToInt64())) return false; }
+            if (N.IsZoomed(hwnd)) return false;            // maximized by other means: corrected like any other window
+            Hold(hwnd, 900);
+            Post(delegate
+            {
+                if (N.IsIconic(hwnd))                      // minimized again in the meantime: still prepared
+                {
+                    lock (CacheGate) { Parked[hwnd.ToInt64()] = true; }
+                    return;
+                }
+                IntPtr hMon = N.MonitorFromWindow(hwnd, N.MONITOR_DEFAULTTONEAREST);
+                Zone home = HomeOf(hwnd, hMon, ZonesOf(hMon));
+                if (home == null || DisplaySettling || OffConsole) N.ShowWindow(hwnd, N.SW_MAXIMIZE);
+                else MaximizeIntoRect(hwnd, home.Rect, "RETURN -> [" + home.Name + "]");
+            });
+            return true;
+        }
+
+        // Without ZoneMax nobody would maximize these windows when they open, so Windows gets that job back.
+        public static void ReleaseParked()
+        {
+            List<long> parked;
+            lock (CacheGate) { parked = new List<long>(Parked.Keys); Parked.Clear(); }
+            foreach (long k in parked)
+            {
+                IntPtr h = (IntPtr)k;
+                N.WINDOWPLACEMENT wp = new N.WINDOWPLACEMENT();
+                wp.length = Marshal.SizeOf(typeof(N.WINDOWPLACEMENT));
+                if (!N.IsIconic(h) || !N.GetWindowPlacement(h, ref wp)) continue;
+                wp.flags |= N.WPF_RESTORETOMAXIMIZED;
+                wp.showCmd = N.SW_SHOWMINNOACTIVE;
+                N.SetWindowPlacement(h, ref wp);
+            }
         }
 
         // The Electron counterpart of the whole-monitor explosion. Every guard below exists to
@@ -2324,6 +2413,7 @@ namespace ZoneMax
         {
             try { if (watchdog != null) watchdog.Dispose(); } catch { }
             try { Engine.Disarm(); } catch { }
+            try { Engine.ReleaseParked(); } catch { }
             try { Engine.ResetWorkAreasToDefault(); } catch { }
             try { if (hookLoc != IntPtr.Zero) N.UnhookWinEvent(hookLoc); } catch { }
             try { if (hookFg != IntPtr.Zero) N.UnhookWinEvent(hookFg); } catch { }
