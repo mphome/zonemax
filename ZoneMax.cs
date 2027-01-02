@@ -74,6 +74,8 @@ namespace ZoneMax
         public const int SPIF_UPDATEINIFILE = 0x0001;
         public const int SPIF_SENDCHANGE = 0x0002;
 
+        public const uint SWP_NOSIZE = 0x0001;
+        public const uint SWP_NOMOVE = 0x0002;
         public const uint SWP_NOZORDER = 0x0004;
         public const uint SWP_NOACTIVATE = 0x0010;
 
@@ -101,6 +103,7 @@ namespace ZoneMax
         public const int WM_KEYDOWN = 0x0100;
         public const int WM_SYSKEYDOWN = 0x0104;
         public const int WM_NCHITTEST = 0x0084;
+        public const int WM_WINDOWPOSCHANGING = 0x0046;
         public const int HTCAPTION = 2;
         public const int HTMAXBUTTON = 9;
         public const uint SMTO_ABORTIFHUNG = 0x0002;
@@ -175,6 +178,7 @@ namespace ZoneMax
         [StructLayout(LayoutKind.Sequential)] public struct KBDLLHOOKSTRUCT { public uint vkCode; public uint scanCode; public uint flags; public uint time; public IntPtr dwExtraInfo; }
         [StructLayout(LayoutKind.Sequential)] public struct APPBARDATA { public int cbSize; public IntPtr hWnd; public uint uCallbackMessage; public uint uEdge; public RECT rc; public IntPtr lParam; }
         [StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public int cbSize; public uint dwTime; }
+        [StructLayout(LayoutKind.Sequential)] public struct WINDOWPOS { public IntPtr hwnd; public IntPtr hwndInsertAfter; public int x, y, cx, cy; public uint flags; }
         [StructLayout(LayoutKind.Sequential)] public struct WINDOWPLACEMENT { public int length; public int flags; public int showCmd; public POINT ptMinPosition; public POINT ptMaxPosition; public RECT rcNormalPosition; }
 
         public delegate void WinEventProc(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time);
@@ -234,6 +238,7 @@ namespace ZoneMax
         [DllImport("user32.dll")] public static extern bool UnhookWindowsHookEx(IntPtr h);
         [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr h, int code, IntPtr w, IntPtr l);
         [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, int msg, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr res);
+        [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")] public static extern IntPtr SendWindowPos(IntPtr h, int msg, IntPtr w, ref WINDOWPOS l, uint flags, uint ms, out IntPtr res);
         [DllImport("user32.dll", SetLastError = true)] public static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
         [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr h, int id);
         [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
@@ -639,6 +644,7 @@ namespace ZoneMax
                 Post(delegate { MaximizeIntoRect(h, r, why); });
                 misplaced++;
             }
+            ShowTrueWorkArea();     // the windows that did not have to move saw the other screens too
             return misplaced;
         }
 
@@ -779,6 +785,14 @@ namespace ZoneMax
             lock (Gate)
             {
                 armedMonitor = IntPtr.Zero;
+                // Set quietly first: the broadcast makes every app that last saw a zone re-maximize across
+                // the whole monitor, and at startup nothing remembers yet which zone it was in.
+                foreach (KeyValuePair<long, N.RECT> kv in found)
+                {
+                    N.RECT w = kv.Value;
+                    if (w.Area > 0) N.SystemParametersInfo(N.SPI_SETWORKAREA, 0, ref w, 0);
+                }
+                ShowTrueWorkAreaNow();
                 foreach (KeyValuePair<long, N.RECT> kv in found)
                 {
                     N.RECT w = kv.Value;
@@ -998,6 +1012,11 @@ namespace ZoneMax
                 foreach (long k in Parked.Keys)
                     if (!N.IsWindow((IntPtr)k)) { if (dead == null) dead = new List<long>(); dead.Add(k); }
                 if (dead != null) foreach (long k in dead) Parked.Remove(k);
+
+                dead = null;
+                foreach (long k in Calm.Keys)
+                    if (!N.IsWindow((IntPtr)k)) { if (dead == null) dead = new List<long>(); dead.Add(k); }
+                if (dead != null) foreach (long k in dead) Calm.Remove(k);
             }
         }
 
@@ -1065,6 +1084,7 @@ namespace ZoneMax
                 return true;
             }, IntPtr.Zero);
             App.Log("adopted " + adopted + " pre-existing zoomed window(s)");
+            ShowTrueWorkArea();
         }
 
         public static bool Manageable(IntPtr hwnd)
@@ -1161,6 +1181,7 @@ namespace ZoneMax
                     }
                 }
             }
+            ShowTrueWorkArea();
             N.RECT got; N.GetWindowRect(hwnd, out got);
             App.Log("ACT  " + why + "   \"" + N.TitleOf(hwnd) + "\"" + Tag(hwnd)
                     + (attempt > 1 ? "  (attempt " + attempt + ")" : ""));
@@ -1206,6 +1227,7 @@ namespace ZoneMax
             // us here (Win+Shift+S), where it means nothing of the sort.
             if (!ignoreShift && (N.GetAsyncKeyState(N.VK_SHIFT) & 0x8000) != 0) return;
             if (z.Rect.Area <= 0) return;
+            if (armedMonitor == IntPtr.Zero && IsCalm(hwnd) && N.IsZoomed(hwnd)) return;
 
             N.RECT zr = z.Rect;
             IntPtr mon = N.MonitorFromRect(ref zr, N.MONITOR_DEFAULTTONEAREST);
@@ -1265,6 +1287,79 @@ namespace ZoneMax
             if (back.Area > 0) N.SystemParametersInfo(N.SPI_SETWORKAREA, 0, ref back, 0);
             armedMonitor = IntPtr.Zero;
             if (Cfg.Verbose) App.Log("     DISARM workarea -> " + back);
+            ShowTrueWorkArea();
+        }
+
+        // ---- apps that follow the work area ----------------------------------------
+        // Chrome and everything built on it remember the work area they last saw. Whenever such a window is
+        // activated or restacked, it compares that with the current one and, if they differ, re-maximizes into
+        // the current one. A window maximized into a zone has last seen that zone, so the next activation
+        // throws it across the whole monitor, or into the other zone while that one is armed.
+        // The comparison happens on WM_WINDOWPOSCHANGING. Sending that message ourselves makes the app take
+        // note of the real work area, while the position it asks for in return comes back to us and is
+        // dropped: the window does not move. From then on it stays where it is for as long as nothing is
+        // armed, so a calm window is not armed for. Any other app answers that it stays put, which is the
+        // same thing. A window that keeps asking for another position is never calm and is armed for as usual.
+        static readonly Dictionary<long, bool> Calm = new Dictionary<long, bool>();     // CacheGate
+        static bool showPending;                                                         // CacheGate
+
+        static bool IsCalm(IntPtr hwnd)
+        {
+            lock (CacheGate) { return Calm.ContainsKey(hwnd.ToInt64()); }
+        }
+
+        public static void ShowTrueWorkArea()
+        {
+            lock (CacheGate) { if (showPending) return; showPending = true; }
+            Post(delegate
+            {
+                lock (CacheGate) { showPending = false; }
+                ShowTrueWorkAreaNow();
+            });
+        }
+
+        static void ShowTrueWorkAreaNow()
+        {
+            List<IntPtr> windows = new List<IntPtr>();
+            N.EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                if (!N.IsZoomed(h) || !Manageable(h)) return true;
+                IntPtr hMon = N.MonitorFromWindow(h, N.MONITOR_DEFAULTTONEAREST);
+                N.RECT r;
+                if (ZonesOf(hMon).Count > 1 && N.GetWindowRect(h, out r)
+                    && !r.NearlyEquals(TrueWorkOf(hMon).Inflate(N.Border()), 16)) windows.Add(h);
+                return true;
+            }, IntPtr.Zero);
+
+            List<IntPtr> again = new List<IntPtr>();
+            foreach (IntPtr h in windows) if (!StaysPut(h)) again.Add(h);
+            if (again.Count == 0) return;
+            Thread.Sleep(40);          // Chrome ignores further position messages until its own queue has run
+            foreach (IntPtr h in again)
+            {
+                bool calm = StaysPut(h);
+                if (Cfg.Verbose) App.Log("     CALM " + Tag(h) + " " + calm);
+            }
+        }
+
+        static bool StaysPut(IntPtr hwnd)
+        {
+            lock (Gate)
+            {
+                // Armed again already: the next disarm comes back here.
+                if (armedMonitor != IntPtr.Zero || Dragging || DisplaySettling || OffConsole) return true;
+                N.RECT r;
+                if (!N.IsZoomed(hwnd) || !N.GetWindowRect(hwnd, out r)) return true;
+                N.WINDOWPOS p = new N.WINDOWPOS();
+                p.hwnd = hwnd;
+                p.x = r.Left; p.y = r.Top; p.cx = r.Width; p.cy = r.Height;
+                p.flags = N.SWP_NOSIZE | N.SWP_NOMOVE | N.SWP_NOZORDER | N.SWP_NOACTIVATE;
+                IntPtr res;
+                bool calm = N.SendWindowPos(hwnd, N.WM_WINDOWPOSCHANGING, IntPtr.Zero, ref p, N.SMTO_ABORTIFHUNG, 100, out res) != IntPtr.Zero
+                            && (p.flags & (N.SWP_NOSIZE | N.SWP_NOMOVE)) == (N.SWP_NOSIZE | N.SWP_NOMOVE);
+                lock (CacheGate) { if (calm) Calm[hwnd.ToInt64()] = true; else Calm.Remove(hwnd.ToInt64()); }
+                return calm;
+            }
         }
 
         // ---- mid-drag native-Snap suppression --------------------------------------
